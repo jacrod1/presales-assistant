@@ -1,507 +1,482 @@
-// src/routes/research.js
+// routes/research.js
 const express = require('express');
-const router = express.Router();
 const axios = require('axios');
+const router = express.Router();
+
 const CacheService = require('../services/cacheService');
 const logger = require('../utils/logger');
 const rateLimiter = require('../middleware/rateLimiter');
 
-const YOU_API_KEY = process.env.YOU_API_KEY;
-const YOU_SEARCH_URL = process.env.YOU_SEARCH_URL;
-const YOU_RESEARCH_URL = process.env.YOU_RESEARCH_URL;
+// ---- ENV ----
+const YOU_API_KEY = process.env.YOU_API_KEY; // same key for Search + Agents
+const YOU_AGENTS_URL = process.env.YOU_AGENTS_URL; // Advanced Agen
+const YOU_LEGACY_SEARCH_URL = process.env.YOU_SEARCH_URL;   // legacy
 
-// Apply rate limiting to all research routes
+const ENABLE_DEEP_RESEARCH = process.env.ENABLE_DEEP_RESEARCH !== 'false'; // keep enabled by default
+
+// Safety checks
+if (!YOU_API_KEY) {
+  logger.warn('YOU_API_KEY is not set — live searches/agents will fallback.');
+}
+
 router.use(rateLimiter);
 
-// Main research endpoint
-router.post('/company', async (req, res) => {
-  const startTime = Date.now();
-  const { companyName, industry, currentERP, competitors, executives } = req.body;
+// -----------------------------
+// Helpers: You.com Search (simple POST)
+// -----------------------------
 
-  if (!companyName) {
-    return res.status(400).json({ 
-      error: 'Company name is required' 
+// --- tiny util to safely parse JSON from agent output ---
+function safeJsonParse(str, fallback = null) {
+  try { return JSON.parse(str); } catch { return fallback; }
+}
+
+function normalizeYouResults(res) {
+  // Support all shapes we've seen
+  const web =
+    res?.results?.web ||
+    res?.web ||
+    res?.hits ||
+    [];
+
+  const news =
+    res?.results?.news ||
+    res?.news ||
+    [];
+
+  return { web, news };
+}
+
+function host(u) {
+  try { return new URL(u).hostname; } catch { return ''; }
+}
+
+function textOf(item) {
+  return item?.snippet || item?.description || item?.title || '';
+}
+
+// -----------------------------
+// youSearch
+// -----------------------------
+
+async function youSearch(query, opts = {}) {
+  const { count = 8, freshness= 'week', country='US'} = opts;
+  try {
+    const { data } = await axios.get(YOU_LEGACY_SEARCH_URL, {
+      params: {query, count },
+        headers: {
+          'x-api-key': YOU_API_KEY,
+          'Content-Type': 'application/json'
+        },
+        timeout: 15000,
+        validateStatus: s => s < 500
+      }
+    );
+    if (data) return data;
+  } catch (e) {
+    if (e?.response?.status && e.response.status !== 403) {
+      console.error('[youSearch:legacy] failed', e.response.status);
+    }
+  }
+}
+
+// -----------------------------
+// Section builders - profileCompany
+// -----------------------------
+async function profileCompany(companyName) {
+  const q = `${companyName} company profile about`;
+  const res = await youSearch(q, { count: 5 });
+
+  //Debug
+  console.log(`[DEBUG] profileCompany(${companyName}) raw:`, JSON.stringify(res, null, 2));
+
+  const { web, news } = normalizeYouResults(res);
+  const best = news?.[0] || web?.[0] || null;
+
+  return {
+    name: companyName,
+    domain: best?.url ? new URL(best.url).hostname : undefined,
+    snippet: best?.snippet || best?.title || ''
+  };
+}
+
+// -----------------------------
+// Section builders - getCompanyNews
+// -----------------------------
+async function getCompanyNews(companyName) {
+  const q = ` give me the most recent press releases for ${companyName}`;
+  const res = await youSearch(q, { count: 8, freshness: 'month' });
+
+  //Debug
+  console.log(`[DEBUG] getCompanyNews(${companyName}) raw:`, JSON.stringify(res, null, 2));
+  
+  const { web, news } = normalizeYouResults(res);
+  const items = (news?.length ? news: web).slice(0,8);
+
+  return items.map(x => ({
+    headline: x.title || x.headline || x.snippet || '',
+    url: x.url,
+    source: x.source || (x.url ? new URL(x.url).hostname : ''),
+    date: x.page_age || undefined
+  }));
+}
+
+// -----------------------------
+// Section builders - detectTechStack
+// -----------------------------
+async function detectTechStack(companyName) {
+  // heuristic indicators from search snippets
+  const q = `what ERP system is ${companyName} using?  check job postings, forums, and press releases.`;
+  const res = await youSearch(q, { count: 50 });
+
+  //Debug
+  console.log(`[DEBUG] detectTechStack(${companyName}) raw:`, JSON.stringify(res, null, 2));
+
+  const { web } = normalizeYouResults(res);
+
+  const CANDIDATES = [
+    'Dynamics 365 Business Central',
+    'Dynamics 365 Finance',
+    'Dynamics 365',
+    'Business Central',
+    'Microsoft Dynamics',
+    'SAP',
+    'Oracle',
+    'NetSuite',
+    'Sage',
+    'QuickBooks',
+    'Infor',
+    'Epicor'
+  ];
+
+  const counts = {};
+  const indicators = [];
+
+  const confFromUrl = (u) => {
+    const h = host(u);
+    if (/(linkedin|indeed|workday|greenhouse|lever)\./i.test(h)) return 'High';
+    if (/(news|prweb|bloomberg|yahoo|reuters|wsj|ft)\./i.test(h)) return 'Medium';
+    return 'Low';
+  };
+
+  web.forEach (w => {
+    const title = w?.title || '';
+    const body = textOf(w);
+    const blob = `${title} ${body}`.toLowerCase();
+
+    CANDIDATES.forEach(erp => {
+      if (blob.includes(erp.toLowerCase())) {
+        counts[erp] = (counts[erp] || 0) + 1;
+        indicators.push({
+          sorce: host(w.url) || 'web',
+          text: body || title,
+          url: w.url,
+          erp,
+          confidence: confFromUrl(w.url)
+        });
+      }
     });
+  });
+
+  const sorted = Object.entries(counts).sort((a,b) => b[1] - a[1]);
+  let erp = sorted[0]?.[0] || 'Unknown';
+
+  if (erp === 'Microsoft Dynamics') erp = 'Dynamics 365 (unspecified)';
+  if (erp === 'Business Central') erp = 'Dynamics 365 Business Central';
+
+  const topIndicators = indicators
+    .filter(i => i.erp === erp)
+    .slice(0, 6);
+
+    return {
+      erp,
+      stack: [],
+      indicators: topIndicators,
+      confidence_score: counts[erp] || 0,
+      all_mentions: counts
+    };
+}
+
+// -----------------------------
+// Section builders - findGrowthSignals
+// -----------------------------
+async function findGrowthSignals(companyName) {
+  const q = `is ${companyName} growing?  check press releases and job postings and other things that might give me recent and accurate info`;
+  const res = await youSearch(q, { count: 8 });
+
+  //Debug
+  console.log(`[DEBUG] findGrowthSignals(${companyName}) raw:`, JSON.stringify(res, null, 2));
+
+  const { web, news } = normalizeYouResults(res);
+  const items = (web?.length ? web : news).slice(0, 8);
+
+  return items
+    .map(w => {
+      const src = host(w.url);
+      const url = w?.url
+      const title = w?.title || textOf(w) || 'Job/Expansion';
+      const date = w?.page_age ? ` (${w.page_age})` : '';
+    return { title, url, src, date };
+  })
+  .filter(Boolean)
+  .slice(0,8);
+}
+
+// -----------------------------
+// Section builders - extractPainPoints
+// -----------------------------
+async function extractPainPoints(companyName) {
+  const q = `${companyName} issues challenges problems complaints forum`;
+  const res = await youSearch(q, { count: 8, freshness: 'year' });
+
+  //Debug
+  console.log(`[DEBUG] extractPainPoints(${companyName}) raw:`, JSON.stringify(res, null, 2));
+
+  const { web, news } = normalizeYouResults(res);
+  const items = (web?.length ? web : news).slice(0, 8);
+
+  const painKeywords = ['difficult', 'slow', 'manual', 'outdate', 'limited', 'issue', 'problem', 'challenge', 'complaint', 'support'];
+
+  return items.map(w => {
+    const txt = textOf(w);
+    return {
+      point: (txt || w?.title || '').slice(0, 220),
+      url: w.url,
+      source: host(w.url),
+      date: w?.page_age
+    };
+  }).filter(p => {
+    const t = (p.point || '').toLowerCase();
+    return painKeywords.some(k => t.includes(k));
+  }).slice(0, 6);
+}
+
+// -----------------------------
+// Talking Points
+// -----------------------------
+function localTalkingPointsFallback(data) {
+  const company = data.companyName;
+  const erp = data?.techStack?.erp || 'their current system';
+  const signal = (data.growthSignals || [])[0];
+  const pain = (data.painPoints || []).map(p => p.point).find(Boolean);
+  const news = (data.news || []).slice(0, 2).map(n => n.headline).filter(Boolean);
+  return [
+    `${company}: migrate from ${erp} to Business Central to unify finance + ops and standardize processes (faster close, fewer reconciliations).`,
+    signal ? `Recent activity (“${signal}”) hints at scale/hiring — BC’s approvals & workflows keep throughput high without extra headcount.`
+           : `As you scale, BC’s approvals & workflows reduce swivel-chair work and control risk.`,
+    pain   ? `We’ve seen similar pain (“${pain}”). BC centralizes master data and automates handoffs across sales, purchasing, inventory, and finance.`
+           : `BC removes swivel-chair work by centralizing master data and automating handoffs across sales, purchasing, inventory, and finance.`,
+    news.length ? `Given: ${news.join('; ')}. Phase rollout: Finance first (30–60 days), then Inventory/Projects — incremental value, low disruption.`
+                : `Phase rollout: Finance first (30–60 days), then Inventory/Projects — incremental value, low disruption.`
+  ];
+}
+
+// -----------------------------
+// Talking Points
+// -----------------------------
+async function generateTalkingPoints(data) {
+  const input = `
+You are a sales strategist preparing for a discovery call.
+
+Company: ${data.companyName}
+Current ERP: ${data?.techStack?.erp || 'Unknown'}
+Recent News: ${(data.news || []).map(n => n.headline).slice(0,5).join('; ')}
+Growth Signals: ${(data.growthSignals || []).slice(0,5).join('; ')}
+Pain Points: ${(data.painPoints || []).map(p => p.point).slice(0,5).join('; ')}
+
+Task: Generate exactly 4-5 specific, actionable talking points to sell Dynamics 365 Business Central.
+Constraints:
+- Reference the company context above.
+- Tie each point to a business outcome (not features).
+- Tone: conversational.
+- Output strictly as a numbered list (1. … 2. …).
+`.trim();
+
+try {
+  const { data: resp } = await axios.post(
+    YOU_AGENTS_URL,
+    { agent: 'advanced', input },
+      {
+        headers: {
+          'Authorization': `Bearer ${YOU_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        timeout: 100000
+      }
+  );
+
+  if (!resp || !resp.output) {
+    throw new Error('No output field in response from You.com Agents API');
   }
 
+  const answer = resp.output.toString();
+
+  const points = answer
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => /^\d+\./.test(l))
+    .map(l => l.replace(/^\d+\.\s*/, ''))
+    .filter(Boolean);
+
+  if (!points.length) {
+    throw new Error('Agent response did not contain numbered talking points');
+  }
+
+  return points;
+} catch (err) {
+  logger.error('[Talking Points][Advanced Agent] failed:', {
+    status: err?.response?.status,
+    message: err.message,
+    response: err?.response?.data || null
+  });
+  console.error('[Talking Points] generation failed:', err.message);
+
+  return [];
+}
+}
+// -----------------------------
+// Deep-Dive (live crawl synthesis, no research API)
+// -----------------------------
+router.post('/deep-dive', async (req, res) => {
+  if (!ENABLE_DEEP_RESEARCH) return res.status(501).json({ error: 'Deep research disabled.' });
   try {
-    // Check cache first
-    const cached = await CacheService.get(companyName);
-    if (cached) {
+    const { companyName } = req.body;
+    if (!companyName) return res.status(400).json({ error: 'companyName is required' });
+
+    const [profile, techStack, news, growthSignals, painPoints] = await Promise.all([
+      profileCompany(companyName),
+      detectTechStack(companyName),
+      getCompanyNews(companyName),
+      findGrowthSignals(companyName),
+      extractPainPoints(companyName)
+    ]);
+
+    const summary = [];
+    if (profile?.name || profile?.domain) {
+      summary.push(`Company profile: ${profile?.name || companyName}${profile?.domain ? ` (${profile.domain})` : ''}.`);
+    }
+    if (techStack?.erp || (techStack?.stack && techStack.stack.length)) {
+      summary.push(
+        `Technology: ERP=${techStack?.erp || 'Unknown'}${techStack?.stack?.length ? `; Notables: ${techStack.stack.slice(0,6).join(', ')}` : ''}.`
+      );
+    }
+    if (growthSignals?.length) {
+      summary.push(`Growth signals (${growthSignals.length}): ${growthSignals.slice(0,5).join(' • ')}.`);
+    }
+    if (painPoints?.length) {
+      const ptxt = painPoints.map(p => p.point || p).filter(Boolean).slice(0,5).join(' • ');
+      if (ptxt) summary.push(`Potential pain points: ${ptxt}.`);
+    }
+    if (news?.length) {
+      const top = news.slice(0,3).map(n => n.headline).filter(Boolean);
+      if (top.length) summary.push(`Recent news: ${top.join(' | ')}`);
+    }
+
+    const citations = [];
+    (news || []).forEach(n => citations.push({ title: n.headline || n.title, url: n.url }));
+    (techStack?.indicators || []).forEach(i => citations.push({ title: i.text || i.source, url: i.url }));
+
+    const deepDive = {
+      ai_analysis: summary.join('\n'),
+      sources: citations.filter(s => s?.url).slice(0, 40),
+      detailed_sources: citations.filter(s => s?.url).slice(0, 40)
+    };
+
+    res.json(deepDive);
+  } catch (e) {
+    logger.error('Deep dive failed:', e);
+    res.status(500).json({ error: 'Deep dive failed', message: e?.message });
+  }
+});
+
+// -----------------------------
+// Main research orchestrator
+// -----------------------------
+router.post('/company', async (req, res) => {
+  const { companyName } = req.body;
+  if (!companyName) return res.status(400).json({ error: 'companyName is required' });
+
+  try {
+    // Try cache
+    const cached = await CacheService.get(companyName); // {research,timestamp}
+    if (cached?.research) {
       logger.info(`Served cached research for ${companyName}`);
+      const ageMs = Date.now() - new Date(cached.timestamp).getTime();
       return res.json({
-        ...cached,
-        cached: true,
-        cache_age: cached.timestamp
+        ...cached.research,
+        metadata: { ...(cached.research.metadata || {}), cached: true, cache_timestamp: cached.timestamp, cache_age_ms: ageMs }
       });
     }
 
-    logger.info(`Starting research for ${companyName}`);
+    // Live crawl
+    const [profile, techStack, news, growthSignals, painPoints] = await Promise.all([
+      profileCompany(companyName),
+      detectTechStack(companyName),
+      getCompanyNews(companyName),
+      findGrowthSignals(companyName),
+      extractPainPoints(companyName)
+    ]);
 
-    // Run research modules in parallel
-    const [
-      profile,
+    const talkingPoints = await generateTalkingPoints({
+      companyName,
+      industry: profile?.industry,
       techStack,
       news,
       growthSignals,
       painPoints
-    ] = await Promise.all([
-      findCompanyProfile(companyName),
-      detectTechStack(companyName, currentERP),
-      findRecentNews(companyName),
-      findGrowthSignals(companyName),
-      findPainPoints(companyName, industry)
-    ]);
-
-    // Generate talking points based on findings
-    const talkingPoints = await generateTalkingPoints({
-      companyName,
-      profile,
-      techStack,
-      news,
-      growthSignals,
-      painPoints,
-      industry
     });
 
     const research = {
       company: profile,
       currentTech: techStack,
-      recentNews: news,
+      news,
       growthSignals,
       painPoints,
       talkingPoints,
-      metadata: {
-        researched_at: new Date().toISOString(),
-        research_time_ms: Date.now() - startTime,
-        cached: false
-      }
+      metadata: { cached: false, generated_at: new Date().toISOString() }
     };
 
-    // Cache the results
-    await CacheService.set(companyName, research);
-
-    logger.info(`Completed research for ${companyName} in ${Date.now() - startTime}ms`);
-    
-    res.json(research);
-
-  } catch (error) {
-    logger.error(`Research failed for ${companyName}:`, error);
-    res.status(500).json({
-      error: 'Research failed',
-      message: error.message,
-      company: companyName
-    });
-  }
-});
-
-// Quick tech stack check endpoint (faster, cheaper)
-router.post('/quick-check', async (req, res) => {
-  const { companyName } = req.body;
-
-  if (!companyName) {
-    return res.status(400).json({ error: 'Company name is required' });
-  }
-
-  try {
-    const techStack = await detectTechStack(companyName);
-    res.json({
-      company: companyName,
-      erp: techStack.erp,
-      confidence: techStack.confidence_score,
-      top_indicator: techStack.indicators[0]
-    });
-  } catch (error) {
-    logger.error(`Quick check failed for ${companyName}:`, error);
-    res.status(500).json({ error: 'Quick check failed', message: error.message });
-  }
-});
-
-// Batch research endpoint (process multiple companies)
-router.post('/batch', async (req, res) => {
-  const { companies } = req.body;
-
-  if (!Array.isArray(companies) || companies.length === 0) {
-    return res.status(400).json({ 
-      error: 'Companies array is required' 
-    });
-  }
-
-  if (companies.length > 10) {
-    return res.status(400).json({ 
-      error: 'Maximum 10 companies per batch request' 
-    });
-  }
-
-  try {
-    logger.info(`Starting batch research for ${companies.length} companies`);
-
-    const results = await Promise.allSettled(
-      companies.map(async (company) => {
-        try {
-          // Check cache first
-          const cached = await CacheService.get(company.name);
-          if (cached) {
-            return { company: company.name, ...cached, cached: true };
-          }
-
-          // Do minimal research for batch
-          const [techStack, news] = await Promise.all([
-            detectTechStack(company.name),
-            findRecentNews(company.name)
-          ]);
-
-          const result = {
-            company: company.name,
-            currentTech: techStack,
-            recentNews: news.slice(0, 3),
-            cached: false
-          };
-
-          // Cache for future
-          await CacheService.set(company.name, result);
-          
-          return result;
-        } catch (error) {
-          return { 
-            company: company.name, 
-            error: error.message 
-          };
-        }
-      })
-    );
-
-    const processed = results.map(result => 
-      result.status === 'fulfilled' ? result.value : result.reason
-    );
-
-    res.json({
-      total: companies.length,
-      successful: processed.filter(r => !r.error).length,
-      failed: processed.filter(r => r.error).length,
-      results: processed
-    });
-
-  } catch (error) {
-    logger.error('Batch research failed:', error);
-    res.status(500).json({ error: 'Batch research failed', message: error.message });
-  }
-});
-
-// Deep dive research (uses expensive Research API + livecrawl)
-router.post('/deep-dive', async (req, res) => {
-  const { companyName, industry } = req.body;
-
-  if (!companyName) {
-    return res.status(400).json({ error: 'Company name is required' });
-  }
-
-  try {
-    logger.info(`Starting deep dive research for ${companyName}`);
-
-    // Use You.com Research API for comprehensive analysis
-    const researchQuery = `
-      Provide a comprehensive analysis of ${companyName}:
-      1. Current technology stack and ERP system
-      2. Recent business developments and growth signals
-      3. Key pain points and challenges
-      4. Decision maker backgrounds
-      5. Competitive positioning in ${industry || 'their industry'}
-      6. Digital transformation readiness
-      
-      Include specific citations and dates where possible.
-    `;
-
-    const researchResponse = await axios.post(YOU_RESEARCH_URL, {
-      query: researchQuery
-    }, {
-      headers: {
-        'X-API-Key': YOU_API_KEY,
-        'Content-Type': 'application/json'
-      }
-    });
-
-    // Also get detailed web results with livecrawl
-    const detailedSearch = await axios.get(YOU_SEARCH_URL, {
-      params: {
-        query: `${companyName} company profile technology ERP`,
-        count: 10,
-        livecrawl: 'always'
-      },
-      headers: {
-        'X-API-Key': YOU_API_KEY
-      }
-    });
-
-    const deepDive = {
-      company: companyName,
-      ai_analysis: researchResponse.data.answer,
-      sources: researchResponse.data.search_results,
-      detailed_sources: detailedSearch.data.hits,
-      metadata: {
-        research_depth: 'deep',
-        researched_at: new Date().toISOString()
-      }
-    };
-
-    res.json(deepDive);
-
-  } catch (error) {
-    logger.error(`Deep dive failed for ${companyName}:`, error);
-    res.status(500).json({ 
-      error: 'Deep dive research failed', 
-      message: error.message 
-    });
-  }
-});
-
-// Export research report
-router.post('/export', async (req, res) => {
-  const { companyName, format = 'json' } = req.body;
-
-  if (!companyName) {
-    return res.status(400).json({ error: 'Company name is required' });
-  }
-
-  try {
-    const research = await CacheService.get(companyName);
-    
-    if (!research) {
-      return res.status(404).json({ 
-        error: 'No research found for this company',
-        suggestion: 'Run research first using POST /api/research/company'
-      });
-    }
-
-    if (format === 'json') {
-      res.json(research);
-    } else if (format === 'pdf') {
-      // TODO: Implement PDF generation
-      res.status(501).json({ 
-        error: 'PDF export not yet implemented',
-        available_formats: ['json']
-      });
+    // Cache only when we have talking points
+    if (talkingPoints?.length) {
+      await CacheService.set(companyName, research);
     } else {
-      res.status(400).json({ 
-        error: 'Invalid format',
-        available_formats: ['json', 'pdf']
-      });
+      logger.warn(`Skipped cache write for ${companyName} (no talking points)`);
     }
 
-  } catch (error) {
-    logger.error(`Export failed for ${companyName}:`, error);
-    res.status(500).json({ error: 'Export failed', message: error.message });
+    res.json(research);
+  } catch (e) {
+    logger.error('[research/company] failed:', e);
+    res.status(500).json({ error: 'Research failed', message: e?.message });
   }
 });
 
-// Research helper functions (from previous implementation)
-async function findCompanyProfile(companyName) {
-  const response = await axios.get(YOU_SEARCH_URL, {
-    params: {
-      query: `${companyName} company profile headquarters revenue employees`,
-      count: 5,
-      safesearch: 'moderate'
-    },
-    headers: { 'X-API-Key': YOU_API_KEY }
-  });
-
-  const hits = response.data.hits || [];
-  
-  return {
-    name: companyName,
-    sources: hits.slice(0, 3).map(hit => ({
-      title: hit.title,
-      url: hit.url,
-      snippet: hit.description
-    }))
-  };
-}
-
-async function detectTechStack(companyName, hintERP = null) {
-  const queries = [
-    `${companyName} ERP system`,
-    `site:linkedin.com "${companyName}" ERP`,
-    `site:indeed.com "${companyName}" ERP job`
-  ];
-
-  const searchPromises = queries.map(query => 
-    axios.get(YOU_SEARCH_URL, {
-      params: { query, count: 5 },
-      headers: { 'X-API-Key': YOU_API_KEY }
-    }).catch(err => ({ data: { hits: [] } }))
-  );
-
-  const results = await Promise.all(searchPromises);
-  const erpMentions = {};
-  const indicators = [];
-
-  const erpSystems = [
-    'Dynamics 365', 'Dynamics', 'Business Central', 'NAV',
-    'SAP', 'Oracle', 'NetSuite', 'Sage', 'QuickBooks',
-    'Infor', 'Epicor', 'Microsoft Dynamics'
-  ];
-
-  results.forEach(response => {
-    const hits = response.data.hits || [];
-    hits.forEach(hit => {
-      const content = `${hit.title} ${hit.description}`.toLowerCase();
-      
-      erpSystems.forEach(erp => {
-        if (content.includes(erp.toLowerCase())) {
-          erpMentions[erp] = (erpMentions[erp] || 0) + 1;
-          
-          indicators.push({
-            source: hit.url.includes('linkedin') ? 'LinkedIn' : 
-                   hit.url.includes('indeed') ? 'Job posting' : 'Web search',
-            text: hit.description,
-            confidence: hit.url.includes('linkedin') || hit.url.includes('indeed') ? 'High' : 'Medium',
-            url: hit.url,
-            erp: erp
-          });
-        }
-      });
-    });
-  });
-
-  const sortedMentions = Object.entries(erpMentions).sort(([,a], [,b]) => b - a);
-  const likelyERP = sortedMentions[0]?.[0] || hintERP || 'Unknown';
-
-  return {
-    erp: likelyERP,
-    indicators: indicators.filter(i => i.erp === likelyERP).slice(0, 5),
-    confidence_score: erpMentions[likelyERP] || 0,
-    all_mentions: erpMentions
-  };
-}
-
-async function findRecentNews(companyName) {
-  const response = await axios.get(YOU_SEARCH_URL, {
-    params: {
-      query: `${companyName} news`,
-      count: 10,
-      freshness: 'month'
-    },
-    headers: { 'X-API-Key': YOU_API_KEY }
-  }).catch(err => ({ data: { hits: [] } }));
-
-  const hits = response.data.hits || [];
-  
-  return hits.slice(0, 5).map(hit => ({
-    headline: hit.title,
-    date: hit.page_age || 'Recent',
-    source: new URL(hit.url).hostname,
-    url: hit.url,
-    snippet: hit.description
-  }));
-}
-
-async function findGrowthSignals(companyName) {
-  const signals = [];
-  
-  const queries = [
-    `${companyName} hiring OR jobs`,
-    `${companyName} expansion OR growth OR funding`,
-    `${companyName} acquisition OR merger`
-  ];
-
-  const searchPromises = queries.map(query =>
-    axios.get(YOU_SEARCH_URL, {
-      params: { query, count: 3, freshness: 'year' },
-      headers: { 'X-API-Key': YOU_API_KEY }
-    }).catch(err => ({ data: { hits: [] } }))
-  );
-
-  const results = await Promise.all(searchPromises);
-  
-  results.forEach(response => {
-    response.data.hits?.forEach(hit => {
-      signals.push(`${hit.title} (${hit.page_age || 'Recent'})`);
-    });
-  });
-
-  return signals.slice(0, 10);
-}
-
-async function findPainPoints(companyName, industry) {
-  const response = await axios.get(YOU_SEARCH_URL, {
-    params: {
-      query: `"${companyName}" challenges OR problems OR issues`,
-      count: 5
-    },
-    headers: { 'X-API-Key': YOU_API_KEY }
-  }).catch(err => ({ data: { hits: [] } }));
-
-  const painPoints = [];
-  
-  response.data.hits?.forEach(hit => {
-    const content = hit.description?.toLowerCase() || '';
-    const painKeywords = ['difficult', 'slow', 'manual', 'outdated', 'limited', 'issue', 'problem', 'challenge'];
-    
-    if (painKeywords.some(keyword => content.includes(keyword))) {
-      painPoints.push({
-        point: hit.description,
-        source: new URL(hit.url).hostname,
-        date: hit.page_age,
-        url: hit.url
-      });
-    }
-  });
-
-  return painPoints.slice(0, 5);
-}
-
-async function generateTalkingPoints(data) {
-  const context = `
-Company: ${data.companyName}
-Industry: ${data.industry || 'Unknown'}
-Current ERP: ${data.techStack.erp}
-Recent News: ${data.news.map(n => n.headline).join('; ')}
-Growth Signals: ${data.growthSignals.slice(0, 3).join('; ')}
-Pain Points: ${data.painPoints.map(p => p.point).join('; ')}
-
-Based on this research, generate 4-5 specific, actionable talking points for a sales call to sell Dynamics 365 Business Central. 
-Each talking point should:
-1. Reference specific information about this company
-2. Connect their situation to BC's capabilities
-3. Be conversational and natural
-4. Focus on business value, not features
-
-Format as a numbered list.
-`;
-
+// -----------------------------
+// Cache controls
+// -----------------------------
+router.delete('/cache', async (req, res) => {
+  const { key } = req.query;
+  if (!key) return res.status(400).json({ error: 'key is required' });
   try {
-    const response = await axios.post(YOU_RESEARCH_URL, {
-      query: context
-    }, {
-      headers: {
-        'X-API-Key': YOU_API_KEY,
-        'Content-Type': 'application/json'
-      }
-    });
-
-    const answer = response.data.answer || '';
-    const points = answer
-      .split('\n')
-      .filter(line => line.trim().match(/^\d+\./) || line.trim().startsWith('-'))
-      .map(line => line.replace(/^[-\d.]+\s*/, '').trim())
-      .filter(point => point.length > 20);
-
-    return points.length > 0 ? points : [
-      `${data.companyName} is currently using ${data.techStack.erp}, which may have scaling limitations`,
-      'Recent growth signals suggest they need more robust systems',
-      'Business Central can address their multi-location needs',
-      'Cloud-based solution reduces IT overhead'
-    ];
-
-  } catch (error) {
-    logger.error('Talking points generation failed:', error);
-    return [
-      `${data.companyName} is currently using ${data.techStack.erp}`,
-      'Recent news indicates growth opportunities',
-      'Business Central offers modern cloud capabilities',
-      'Strong partner ecosystem for implementation'
-    ];
+    await CacheService.delete(key);
+    res.json({ ok: true, cleared: key });
+  } catch (e) {
+    logger.error('Cache delete failed', e);
+    res.status(500).json({ error: e.message });
   }
-}
+});
+
+router.delete('/cache/all', async (_req, res) => {
+  try {
+    const count = await CacheService.clearAll();
+    res.json({ ok: true, cleared_files: count });
+  } catch (e) {
+    logger.error('Cache clearAll failed', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+router.get('/cache/stats', async (_req, res) => {
+  const s = await CacheService.stats();
+  res.json(s);
+});
 
 module.exports = router;

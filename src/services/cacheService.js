@@ -36,7 +36,7 @@ class CacheService {
     }
 
     console.log(`✅ Cache hit for ${companyName}`);
-    return data.research;
+    return { research: data.research, timestamp: data.timestamp, key};
   }
 
   static async set(companyName, research) {
@@ -61,6 +61,18 @@ class CacheService {
       total_cached: files.length,
       cache_enabled: process.env.ENABLE_CACHE === 'true'
     };
+  }
+
+  static async delete(companyOrKey){
+    const key = this.getCacheKey(companyOrKey);
+    const p = this.getCachePath(key);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
+  
+  static async clearAll() {
+    const files = fs.readdirSync(CACHE_DIR).filter(f => f.endsWith('.json'));
+    files.forEach(f => fs.unlinkSync(path.join(CACHE_DIR, f)));
+    return files.length;
   }
 }
 
